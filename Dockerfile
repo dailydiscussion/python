@@ -10,10 +10,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg && rm -r
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Copy backend application and permanent account configuration
+# Copy backend application
 COPY moviebox_api/ ./moviebox_api/
 COPY moviebox_api_server.py ./
-COPY saved_account.json ./
 
 ENV PORT=8000 \
     PYTHONUNBUFFERED=1
