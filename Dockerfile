@@ -3,8 +3,8 @@ FROM python:3.11-slim
 
 WORKDIR /app
 
-# Install system ffmpeg (for /stream-compat H.265->H.264 & DASH/HLS downloads)
-RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg && rm -rf /var/lib/apt/lists/*
+# Install system ffmpeg and curl (for /stream-compat, downloads, and /tmdb-resolve)
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg curl && rm -rf /var/lib/apt/lists/*
 
 # Install dependencies
 COPY requirements.txt ./
@@ -15,7 +15,8 @@ COPY moviebox_api/ ./moviebox_api/
 COPY moviebox_api_server.py ./
 
 ENV PORT=8000 \
-    PYTHONUNBUFFERED=1
+    PYTHONUNBUFFERED=1 \
+    PROXY_URL=http://lpmrbkqk:cpege5k4lr07@45.38.107.97:6014
 
 EXPOSE 8000
 
