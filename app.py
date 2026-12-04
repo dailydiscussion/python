@@ -313,18 +313,128 @@ def health_check():
     return {"status": "ok"}
 
 
-# --- Banners ---
+async def build_personalized_recs(seeds: Optional[str], limit_seeds: int = 2) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Fetch TMDB/7movies recommendations for recently watched/saved seed IDs."""
+    if not seeds:
+        return [], []
+
+    raw_seeds = [s.strip() for s in seeds.split(",") if s.strip()]
+    seen_seed_tids = set()
+    parsed_seeds: List[Tuple[Optional[str], str, str]] = []
+    for s in raw_seeds:
+        mtype, tid = parse_subject_id(s)
+        if tid and tid.isdigit() and tid not in seen_seed_tids:
+            seen_seed_tids.add(tid)
+            parsed_seeds.append((mtype, tid, s))
+        if len(parsed_seeds) >= limit_seeds:
+            break
+
+    if not parsed_seeds:
+        return [], []
+
+    tasks = [fetch_7movies_detail(tid, mtype) for mtype, tid, _ in parsed_seeds]
+    results = await asyncio.gather(*tasks, return_exceptions=True)
+
+    sections: List[Dict[str, Any]] = []
+    blended: List[Dict[str, Any]] = []
+    seen_blended = set()
+
+    for res in results:
+        if isinstance(res, Exception) or not isinstance(res, dict):
+            continue
+        mtype = res["media_type"]
+        d = res["payload"]["detail"]
+        seed_title = d.get("title") or d.get("name") or "this title"
+        rec_items: List[Dict[str, Any]] = []
+        for rec in ((d.get("recommendations") or {}).get("results") or [])[:16]:
+            rec_type = rec.get("media_type") or mtype
+            norm = normalize_catalog_item(rec, force_type=rec_type)
+            if not norm or norm["tmdbId"] in seen_seed_tids:
+                continue
+            rec_items.append(norm)
+            if norm["subjectId"] not in seen_blended and norm.get("cover"):
+                seen_blended.add(norm["subjectId"])
+                blended.append(norm)
+        if rec_items:
+            sections.append({
+                "title": f"Because you watched {seed_title}",
+                "type": "SUBJECTS",
+                "items": rec_items,
+            })
+
+    return sections, blended
+
+
+def _rotate_list(items: List[Dict[str, Any]], step: int) -> List[Dict[str, Any]]:
+    if len(items) <= 1:
+        return items
+    offset = step % len(items)
+    return items[offset:] + items[:offset]
+
+
+# --- Banners (Google TV-style mixed & personalized spotlight) ---
 @app.get("/merged-banner")
-async def get_merged_banner():
+async def get_merged_banner(seeds: Optional[str] = None, tab: str = "home"):
     try:
         cat = await fetch_7movies_catalog()
-        slides = (cat.get("heroMovies") or [])[:5]
-        if not slides:
-            slides = (cat.get("popular") or [])[:5]
+        slot = int(time.time() // 1800)  # rotates spotlight mix every 30 min
+
+        tab_norm = (tab or "home").strip().lower()
+        if tab_norm == "movies":
+            pool_a = _rotate_list(cat.get("heroMovies") or [], slot)
+            pool_b = _rotate_list([x for x in (cat.get("popular") or []) if x.get("subjectType") == 1], slot)
+            sources = [pool_a, pool_b]
+        elif tab_norm == "anime":
+            anime_pool = await fetch_anime_pool()
+            anim_rail = []
+            for r in cat.get("genreRails") or []:
+                if "anim" in r["title"].lower():
+                    anim_rail = r["items"]
+                    break
+            sources = [_rotate_list(anime_pool, slot), _rotate_list(anim_rail, slot)]
+        else:
+            hero_movies = _rotate_list(cat.get("heroMovies") or [], slot)
+            hero_tv = _rotate_list(cat.get("heroTv") or [], slot)
+            most_watched = _rotate_list(cat.get("mostWatched") or [], slot)
+            sources = [hero_movies, hero_tv, most_watched]
+
+        _, personal_recs = await build_personalized_recs(seeds, limit_seeds=2)
+        if personal_recs:
+            sources.insert(0, personal_recs)
+
+        slides: List[Dict[str, Any]] = []
+        seen = set()
+        max_len = max((len(s) for s in sources), default=0)
+        for i in range(max_len):
+            for src in sources:
+                if i < len(src):
+                    item = src[i]
+                    if item["subjectId"] not in seen and item.get("cover"):
+                        seen.add(item["subjectId"])
+                        slides.append(item)
+                        if len(slides) >= 6:
+                            return {"slides": slides}
         return {"slides": slides}
     except Exception as e:
         logger.warning(f"/merged-banner failed: {e}")
         return {"slides": []}
+
+
+@app.get("/recommendations")
+async def get_recommendations(seeds: Optional[str] = None):
+    try:
+        sections, blended = await build_personalized_recs(seeds, limit_seeds=2)
+        if not sections:
+            cat = await fetch_7movies_catalog()
+            picks = (cat.get("heroTv") or [])[:6] + (cat.get("heroMovies") or [])[:6]
+            if picks:
+                sections = [{"title": "Top Picks for You", "type": "SUBJECTS", "items": picks}]
+        elif blended:
+            sections.insert(0, {"title": "Top Picks for You", "type": "SUBJECTS", "items": blended[:16]})
+        return {"code": 0, "data": {"sections": sections}}
+    except Exception as e:
+        logger.warning(f"/recommendations failed: {e}")
+        return {"code": 0, "data": {"sections": []}}
 
 
 # --- Catalog Tabs & Feeds ---
